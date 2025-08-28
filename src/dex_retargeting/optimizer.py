@@ -31,6 +31,7 @@ class Optimizer:
                 raise ValueError(
                     f"Joint {target_joint_name} given does not appear to be in robot XML."
                 )
+            # if target_joint_name not in ["15","3"]: # Ignore the thumb and index finger
             idx_pin2target.append(joint_names.index(target_joint_name))
         self.target_joint_names = target_joint_names
         self.idx_pin2target = np.array(idx_pin2target)
@@ -464,6 +465,8 @@ class DexPilotOptimizer(Optimizer):
         len_s1 = len_proj - len_s2
 
         # Update projection indicator
+        # print("Projection distance:", self.project_dist)
+        # print("Escape distance:", self.escape_dist)
         target_vec_dist = np.linalg.norm(target_vector[:len_proj], axis=1)
         self.projected[:len_s1][target_vec_dist[0:len_s1] < self.project_dist] = True
         self.projected[:len_s1][target_vec_dist[0:len_s1] > self.escape_dist] = False
@@ -478,7 +481,22 @@ class DexPilotOptimizer(Optimizer):
         # Update weight vector
         normal_weight = np.ones(len_proj, dtype=np.float32) * 1
         high_weight = np.array([200] * len_s1 + [400] * len_s2, dtype=np.float32)
-        weight = np.where(self.projected, high_weight, normal_weight)
+        # weight = np.where(self.projected, high_weight, normal_weight)
+
+        # --- MOD ---
+        # Adaptive weight for projected distance
+        def adaptive_weight(d, min_d=0.03, max_d=self.escape_dist, w_min=1.0, w_max=200.0):
+            # Inverse distance weighting (can also try exponential or sigmoid)
+            d_clipped = np.clip(d, min_d, max_d)
+            return w_min + (max_d - d_clipped) / (max_d - min_d) * (w_max - w_min)
+        
+        weight = np.where(
+            self.projected,
+            adaptive_weight(target_vec_dist[:len_proj]),
+            normal_weight
+        )
+
+        # --- MOD ---
 
         # We change the weight to 10 instead of 1 here, for vector originate from wrist to fingertips
         # This ensures better intuitive mapping due wrong pose detection
@@ -492,20 +510,52 @@ class DexPilotOptimizer(Optimizer):
             )
         )
 
+        # --- MOD ---
+        # Adaptive projected distance function
+        def adaptive_projected_distance(d, d0=0.03, min_eta=1e-4, d_max=self.escape_dist, max_eta=self.escape_dist):
+            # Linearly interpolate between min_eta and max_eta depending on d
+            # Below d0 → use min_eta, above escape_dist → use max_eta
+            if d <= d0:
+                return min_eta
+            elif d >= d_max:
+                return max_eta
+            else:
+                t = (d - d0) / (0.05 - d0)
+                return min_eta + t * (max_eta - min_eta)
+        # --- MOD ---
+
+
+
         # Compute reference distance vector
         normal_vec = target_vector * self.scaling  # (10, 3)
         dir_vec = target_vector[:len_proj] / (target_vec_dist[:, None] + 1e-6)  # (6, 3)
         projected_vec = dir_vec * self.projected_dist[:, None]  # (6, 3)
+        adaptive_eta = np.array([
+            adaptive_projected_distance(d)
+            for d in target_vec_dist[:len_proj]
+        ])
+        projected_vec = dir_vec * adaptive_eta[:, None]
+
+        # print("Target vector distance:", target_vec_dist[:len_proj])
+        # print("Adaptive projected distance:", adaptive_eta)
+        # print("Adaptive weight:", weight[:len_proj])
+        # print("Projection indicator:", self.projected)
+        # print("Projected vector:", projected_vec)
+
 
         # Compute final reference vector
         reference_vec = np.where(
             self.projected[:, None], projected_vec, normal_vec[:len_proj]
         )  # (6, 3)
+        # reference_vec = normal_vec[:len_proj]
+
         reference_vec = np.concatenate(
             [reference_vec, normal_vec[len_proj:]], axis=0
         )  # (10, 3)
         torch_target_vec = torch.as_tensor(reference_vec, dtype=torch.float32)
         torch_target_vec.requires_grad_(False)
+
+        print("Reference vector distance:", np.linalg.norm(reference_vec[:len_proj], axis=1))
 
         def objective(x: np.ndarray, grad: np.ndarray) -> float:
             qpos[self.idx_pin2target] = x
@@ -518,16 +568,89 @@ class DexPilotOptimizer(Optimizer):
             target_link_poses = [
                 self.robot.get_link_pose(index) for index in self.computed_link_indices
             ]
-            body_pos = np.array([pose[:3, 3] for pose in target_link_poses])
+            self.body_pos = np.array([pose[:3, 3] for pose in target_link_poses])
+
+
+            # # Torch computation for accurate loss and grad
+            # torch_body_pos = torch.as_tensor(self.body_pos)
+            # torch_body_pos.requires_grad_()
+
+            # # Index link for computation
+            # origin_link_pos = torch_body_pos[self.origin_link_indices, :]
+            # task_link_pos = torch_body_pos[self.task_link_indices, :]
+            # robot_vec = task_link_pos - origin_link_pos
+
+
+            # ---- MOD ----
+            forward_link_names = ["thumb_forward","index_forward"]
+            forward_indices = self.get_link_indices(forward_link_names)
+            forward_poses = [
+                self.robot.get_link_pose(index) for index in forward_indices
+            ]
+            forward_pos = np.array(
+                [pose[:3, 3] for pose in forward_poses]
+            )
+            side_link_names = ["thumb_side","index_side"]
+            side_indices = self.get_link_indices(side_link_names)
+            side_poses = [
+                self.robot.get_link_pose(index) for index in side_indices
+            ]
+            side_pos = np.array(
+                [pose[:3, 3] for pose in side_poses]
+            )
+
+            self.body_pos = np.concatenate(
+                [self.body_pos, forward_pos, side_pos], axis=0
+            )
 
             # Torch computation for accurate loss and grad
-            torch_body_pos = torch.as_tensor(body_pos)
-            torch_body_pos.requires_grad_()
+            torch_body_pos = torch.tensor(self.body_pos, dtype=torch.float32, requires_grad=True)
+            # torch_body_pos.requires_grad_()
 
             # Index link for computation
             origin_link_pos = torch_body_pos[self.origin_link_indices, :]
             task_link_pos = torch_body_pos[self.task_link_indices, :]
             robot_vec = task_link_pos - origin_link_pos
+
+            forward_indices_local = [len(self.computed_link_indices) + i for i in range(len(forward_indices))]
+            side_indices_local = [len(self.computed_link_indices) +len(forward_indices) + i for i in range(len(side_indices))]
+            tip_indices_global = self.get_link_indices(["thumb_tip_head", "index_tip_head"])
+
+            # Map global indices to local indices in computed_link_indices
+            tip_indices_local = []
+            for i in tip_indices_global:
+                if i in self.computed_link_indices:
+                    tip_indices_local.append(self.computed_link_indices.index(i))
+                else:
+                    raise ValueError(f"Tip link index {i} not in computed_link_indices")
+
+            # Now use these local indices to slice torch_body_pos
+            forward_vec = torch_body_pos[forward_indices_local,:] - torch_body_pos[tip_indices_local, :]            # Normalize the forward vectors
+            normed_forward_vec = torch.nn.functional.normalize(forward_vec, dim=1)
+            side_vec = torch_body_pos[side_indices_local,:] - torch_body_pos[tip_indices_local, :]            # Normalize the side vectors
+            normed_side_vec = torch.nn.functional.normalize(side_vec, dim=1)
+
+            # Compute cosine similarity (1 = perfectly parallel)
+            cos_sim_forward = torch.sum(normed_forward_vec[0] * normed_forward_vec[1])
+            cos_sim_side = torch.sum(normed_side_vec[0] * normed_side_vec[1])
+
+            forward_weight = 0.5  # Weight for the forward parallelism loss
+            side_weight = 0.2 # Weight for the side parallelism loss
+
+            # Turn into a loss: penalize deviation from 1 (parallel)
+            if self.projected[0]:
+                self.forward_parallel_loss = (1.0 - cos_sim_forward)**2 * forward_weight
+                self.side_parallel_loss = (1.0 - cos_sim_side)**2 * side_weight
+            else:
+                self.forward_parallel_loss = (1.0 - cos_sim_forward)**2 * 0.0
+                self.side_parallel_loss = (1.0 - cos_sim_side)**2 * 0.0
+
+            # print("Forward vecs:", forward_vec.detach().numpy())
+            # print("Side vecs:", side_vec.detach().numpy())
+            # print("cos_sim_forward:", cos_sim_forward.item())
+            # print("cos_sim_side:", cos_sim_side.item())
+
+            # ---- MOD ----
 
             # Loss term for kinematics retargeting based on 3D position error
             # Different from the original DexPilot, we use huber loss here instead of the squared dist
@@ -537,8 +660,15 @@ class DexPilotOptimizer(Optimizer):
                 * weight
                 / (robot_vec.shape[0])
             ).sum()
-            huber_distance = huber_distance.sum()
-            result = huber_distance.cpu().detach().item()
+            self.huber_distance = huber_distance.sum()
+            # result = huber_distance.cpu().detach().item()
+
+
+            # ---- MOD ----
+            # Add the forward and side parallelism loss to the total loss
+            result = self.huber_distance + self.forward_parallel_loss + self.side_parallel_loss
+            # ---- MOD ----
+
 
             if grad.size > 0:
                 jacobians = []
@@ -551,9 +681,32 @@ class DexPilotOptimizer(Optimizer):
                     link_kinematics_jacobian = link_rot @ link_body_jacobian
                     jacobians.append(link_kinematics_jacobian)
 
+                # ---- MOD: Append forward jacobians manually ----
+                for forward_idx in forward_indices:
+                    forward_body_jacobian = self.robot.compute_single_link_local_jacobian(
+                        qpos, forward_idx
+                    )[:3, ...]
+                    forward_pose = self.robot.get_link_pose(forward_idx)
+                    forward_rot = forward_pose[:3, :3]
+                    forward_jacobian = forward_rot @ forward_body_jacobian
+                    jacobians.append(forward_jacobian)
+                # --------------------------------------------
+                # ---- MOD: Append side jacobians manually ----
+                for side_idx in side_indices:
+                    side_body_jacobian = self.robot.compute_single_link_local_jacobian(
+                        qpos, side_idx
+                    )[:3, ...]
+                    side_pose = self.robot.get_link_pose(side_idx)
+                    side_rot = side_pose[:3, :3]
+                    side_jacobian = side_rot @ side_body_jacobian
+                    jacobians.append(side_jacobian)
+                # --------------------------------------------
+
                 # Note: the joint order in this jacobian is consistent pinocchio
                 jacobians = np.stack(jacobians, axis=0)
-                huber_distance.backward()
+
+                # huber_distance.backward()
+                result.backward()
                 grad_pos = torch_body_pos.grad.cpu().numpy()[:, None, :]
 
                 # Convert the jacobian from pinocchio order to target order
@@ -563,6 +716,10 @@ class DexPilotOptimizer(Optimizer):
                     jacobians = jacobians[..., self.idx_pin2target]
 
                 grad_qpos = np.matmul(grad_pos, np.array(jacobians))
+                # grad_qpos = np.array([
+                #     grad_pos[i].dot(jacobians[i]) for i in range(len(grad_pos))
+                # ]).sum(axis=0)
+
                 grad_qpos = grad_qpos.mean(1).sum(0)
 
                 # In the original DexPilot, γ = 2.5 × 10−3 is a weight on regularizing the Allegro angles to zero
@@ -570,8 +727,15 @@ class DexPilotOptimizer(Optimizer):
                 # In our implementation, we regularize the joint angles to the previous joint angles
                 grad_qpos += 2 * self.norm_delta * (x - last_qpos)
 
+                # Safety check
+                if not np.all(np.isfinite(grad_qpos)):
+                    raise ValueError("Gradient has NaNs or infs")
+                if grad_qpos.shape != grad.shape:
+                    raise ValueError(f"Gradient shape mismatch: got {grad_qpos.shape}, expected {grad.shape}")
+
                 grad[:] = grad_qpos[:]
 
-            return result
+            return result.cpu().detach().item()
+            # return result
 
         return objective
