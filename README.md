@@ -1,3 +1,11 @@
+> ## Notice
+> This repository is a ROS2-adapted fork of [`dexsuite/dex-retargeting`](https://github.com/dexsuite/dex-retargeting), as part of a Master's thesis project on teleoperation and robot learning. The full ROS2 environment is available at [`paulm-08/franka_ros2_fr3_teleop`](https://github.com/paulm-08/franka_ros2_fr3_teleop). The adapted version of the DexPilot optimizer is featured in our system paper: [ViHaTeleop: A Low-Cost, Lightweight Visual-Haptic Teleoperation System for Dexterous Manipulation Learning](https://arxiv.org/abs/2608.16572).
+>
+> **Key Modifications & Contributions**
+> * **Custom Optimization Loss (`dex_retargeting/optimizer.py`):** Extended the optimizer module with a new imitation loss function based on DexPilot, designed for an improved grasp of the robot hand on small objects.
+> * **LEAP Hand Support (`dex_retargeting/leap_hand_utils/`):** Added kinematics and hardware utility modules for LEAP hand integration.
+> * **ROS 2 Integration:** Adapted package structure with `package.xml` and `setup.py` hooks for `colcon` build execution.
+
 <div align="center">
   <h1 align="center"> Dex Retargeting </h1>
   <h3 align="center">
